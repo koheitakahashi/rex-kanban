@@ -114,7 +114,7 @@ export class KanbanApp {
     this.compactMode = persisted.compactMode;
     this.themeName = options.theme ?? persisted.theme;
     this.layoutMode = options.layout ?? "kanban";
-    this.stickySidebar = options.stickySidebar ?? this.layoutMode === "sidebar";
+    this.stickySidebar = options.stickySidebar ?? false;
     this.sidebarSide = options.sidebarSide ?? "before";
     const initialRatio = persisted.sidebarRatio ?? options.sidebarRatio ?? 0.16;
     this.sidebarRatio =

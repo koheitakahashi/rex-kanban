@@ -17,7 +17,7 @@ local DEFAULT_OPTS = {
   ratio = 0.55,
   sidebar_side = "before", -- "before" (left) | "after" (right)
   sidebar_ratio = 0.16,
-  sticky_sidebar = true, -- follow active tab automatically across the session
+  sticky_sidebar = false, -- when false, sidebar stays parked in its tab (no reflow); cmd+e s jumps back to it from other tabs
   bounds = { 0.03, 0.04, 0.94, 0.92 },
   theme = "dark", -- "dark" | "light"
   auto_delete = nil, -- nil (use saved state) | "off" | "on_done" | "on_exit"
@@ -86,19 +86,19 @@ local function find_existing_block(ctx, target_label, active_window_only)
   if active_win then
     local found = find_block_by_label_in_window(active_win, target_label)
     if found then
-      return found, sid
+      return found, sid, active_win.window_id, true
     end
   end
   if active_window_only or not view or type(view.windows) ~= "table" then
-    return nil, sid
+    return nil, sid, nil, false
   end
   for _, win in ipairs(view.windows) do
     local found = find_block_by_label_in_window(win, target_label)
     if found then
-      return found, sid
+      return found, sid, win.window_id, false
     end
   end
-  return nil, sid
+  return nil, sid, nil, false
 end
 
 local function find_root_tiled_anchor(ctx)
@@ -129,6 +129,29 @@ local function close_block(block_id, session_id)
   end
   local ok, res = pcall(rex.call, "block.close", args)
   return ok and res ~= nil
+end
+
+local function focus_block(block_id, session_id, window_id)
+  if not block_id then
+    return false
+  end
+  local args = { block_id = block_id }
+  if type(session_id) == "string" and session_id ~= "" then
+    args.session_id = session_id
+  end
+  local ok, res = pcall(rex.call, "session.focus_block", args)
+  if ok and res ~= nil then
+    return true
+  end
+  if window_id then
+    local wargs = { window_id = window_id }
+    if type(session_id) == "string" and session_id ~= "" then
+      wargs.session_id = session_id
+    end
+    local wok, wres = pcall(rex.call, "session.focus_window", wargs)
+    return wok and wres ~= nil
+  end
+  return false
 end
 
 local function resolve_session_id(ctx)
@@ -237,10 +260,10 @@ local function spawn_sidebar(opts, ctx, side_override)
     "--sidebar-ratio",
     tostring(sidebar_ratio),
   }
-  if opts.sticky_sidebar == false then
-    table.insert(extra_args, "--no-sticky")
-  else
+  if opts.sticky_sidebar == true then
     table.insert(extra_args, "--sticky")
+  else
+    table.insert(extra_args, "--no-sticky")
   end
 
   local cmd = build_command(opts, ctx, "sidebar", extra_args)
@@ -281,10 +304,14 @@ local function toggle_kanban(opts, ctx, mode_override, extra_args)
 end
 
 local function toggle_sidebar(opts, ctx, side_override)
-  -- Session-global sidebar: find across all windows so toggling closes it from any tab
-  local existing_id, sid = find_existing_block(ctx, SIDEBAR_LABEL, false)
+  local existing_id, sid, existing_win_id, in_active = find_existing_block(ctx, SIDEBAR_LABEL, false)
   if existing_id then
-    close_block(existing_id, sid)
+    if in_active or opts.sticky_sidebar == true then
+      close_block(existing_id, sid)
+      return
+    end
+    -- Parked in another tab (e.g. Manager tab): jump back to it without disturbing layouts
+    focus_block(existing_id, sid, existing_win_id)
     return
   end
   spawn_sidebar(opts, ctx, side_override)

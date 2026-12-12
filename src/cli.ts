@@ -16,7 +16,7 @@ Usage:
 
 Options:
   --layout <kanban|sidebar>          Initial layout mode (default: kanban)
-  --sticky / --no-sticky             Follow active tab automatically in sidebar mode (default: on)
+  --sticky / --no-sticky             Follow active tab automatically in sidebar mode (default: off)
   --sidebar-side <before|after>      Edge for sticky sidebar placement (default: before)
   --sidebar-ratio <0.10..0.35>       Preferred width ratio for sticky sidebar (default: 0.16)
   -s, --session <id|label>           Target Rex session (defaults to current session via whoami)
