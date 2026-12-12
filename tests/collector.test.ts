@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { inferPaneAgentInfo, matchKnownAgent } from "../src/rex/collector.js";
-import { parseRexEventLine, RexClient } from "../src/rex/client.js";
+import {
+  computeMoveRatio,
+  findBlockRectInWindow,
+  findEdgeBlockInWindow,
+  parseRexEventLine,
+  RexClient,
+} from "../src/rex/client.js";
 import { formatShortPath, normalizeFileUrlPwd } from "../src/rex/git.js";
 import { getColumnNavTargets, renderBoard } from "../src/tui/renderer.js";
 import { stripAnsi } from "../src/tui/width.js";
@@ -150,6 +156,98 @@ describe("Collector & Rex parsers", () => {
 
     const res = await client.jumpToWindow("session:1", "window:2", "block:9");
     expect(res).toEqual({ ok: true });
+  });
+
+  it("parses active_window_changed with windowId and locates edge anchor blocks + move ratios", () => {
+    const line = JSON.stringify({
+      type: "session_event",
+      payload: {
+        session_id: "session:1",
+        event: {
+          type: "active_window_changed",
+          payload: { window_id: "window:2" },
+        },
+      },
+    });
+    const ev = parseRexEventLine(line);
+    expect(ev?.type).toBe("active_window_changed");
+    expect(ev?.sessionId).toBe("session:1");
+    expect(ev?.windowId).toBe("window:2");
+
+    const win = {
+      window_id: "window:2",
+      label: "Split Tab",
+      layers: [
+        {
+          layer_id: "layer:1",
+          kind: "tiled",
+          layout: {
+            rect: [0, 0, 1, 1] as [number, number, number, number],
+            split: {
+              split_id: "split:1",
+              direction: "horizontal" as const,
+              ratio: 0.4,
+              before: {
+                rect: [0, 0, 0.4, 1] as [number, number, number, number],
+                block_id: "block:left",
+              },
+              after: {
+                rect: [0.4, 0, 0.6, 1] as [number, number, number, number],
+                block_id: "block:right",
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    expect(findEdgeBlockInWindow(win, "before")?.blockId).toBe("block:left");
+    expect(findEdgeBlockInWindow(win, "after")?.blockId).toBe("block:right");
+    expect(findEdgeBlockInWindow(win, "before", "block:left")?.blockId).toBe("block:right");
+    expect(findBlockRectInWindow(win, "block:left")).toEqual([0, 0, 0.4, 1]);
+
+    // Single-pane full width: uses desired ratio directly
+    expect(computeMoveRatio(0.22, 1.0, "before")).toBeCloseTo(0.22, 4);
+    expect(computeMoveRatio(0.22, 1.0, "after")).toBeCloseTo(0.78, 4);
+
+    // Multi-pane anchor (width 0.4): scales ratio so sidebar stays ~22% of full window
+    expect(computeMoveRatio(0.22, 0.4, "before")).toBeCloseTo(0.55, 4);
+    expect(computeMoveRatio(0.22, 0.4, "after")).toBeCloseTo(0.45, 4);
+  });
+
+  it("moveBlock invokes session.move_block via rex api call", async () => {
+    const client = new RexClient();
+    const calls: string[][] = [];
+    vi.spyOn(client, "execRaw").mockImplementation(async (args) => {
+      calls.push(args);
+      return "{}";
+    });
+
+    const res = await client.moveBlock({
+      sessionId: "session:1",
+      blockId: "block:sidebar",
+      anchorBlockId: "block:left",
+      direction: "horizontal",
+      side: "before",
+      ratio: 0.22,
+    });
+    expect(res).toEqual({ ok: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.slice(0, 5)).toEqual([
+      "api",
+      "call",
+      "-s",
+      "session:1",
+      "session.move_block",
+    ]);
+    expect(JSON.parse(calls[0]![5]!)).toEqual({
+      session_id: "session:1",
+      block_id: "block:sidebar",
+      anchor_block_id: "block:left",
+      direction: "horizontal",
+      side: "before",
+      ratio: 0.22,
+    });
   });
 });
 

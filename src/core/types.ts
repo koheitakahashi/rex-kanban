@@ -65,9 +65,24 @@ export interface RawBlockSummary {
   owner?: string;
 }
 
+export interface RawLayoutSplit {
+  split_id: string;
+  direction: "horizontal" | "vertical";
+  ratio: number;
+  before?: RawLayoutNode;
+  after?: RawLayoutNode;
+}
+
+export interface RawLayoutNode {
+  rect?: [number, number, number, number];
+  block_id?: string;
+  split?: RawLayoutSplit;
+}
+
 export interface RawLayerSummary {
   layer_id: string;
   kind: string;
+  layout?: RawLayoutNode;
   blocks?: RawBlockSummary[];
 }
 
@@ -177,6 +192,7 @@ export interface PersistedState {
 export interface RexStreamEvent {
   type: string;
   sessionId?: string;
+  windowId?: string;
   blockId?: string;
   eventName?: string;
   payload?: Record<string, unknown>;
@@ -186,6 +202,9 @@ export interface BoardOptions {
   selfBlockId: string | null;
   sessionId: string | null;
   layout?: LayoutMode;
+  stickySidebar?: boolean;
+  sidebarSide?: "before" | "after";
+  sidebarRatio?: number;
   server?: string;
   autoDeleteMode?: AutoDeleteMode;
   autoDeleteDelaySec?: number;

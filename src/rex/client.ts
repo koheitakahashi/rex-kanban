@@ -3,9 +3,11 @@ import { promisify } from "node:util";
 import type {
   ProgramStatusRecord,
   RawClientInfo,
+  RawLayoutNode,
   RawProcessResult,
   RawSessionInspect,
   RawSessionSummary,
+  RawWindowSummary,
   RexStreamEvent,
 } from "../core/types.js";
 
@@ -15,6 +17,15 @@ export interface RexClientOptions {
   bin?: string;
   server?: string;
   timeoutMs?: number;
+}
+
+export interface MoveBlockParams {
+  sessionId: string;
+  blockId: string;
+  anchorBlockId: string;
+  direction?: "horizontal" | "vertical";
+  side?: "before" | "after";
+  ratio?: number;
 }
 
 export interface CreateWindowParams {
@@ -336,6 +347,48 @@ export class RexClient {
     }
   }
 
+  async focusBlock(
+    sessionId: string,
+    blockId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async moveBlock(params: MoveBlockParams): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const payload: Record<string, unknown> = {
+        session_id: params.sessionId,
+        block_id: params.blockId,
+        anchor_block_id: params.anchorBlockId,
+        direction: params.direction ?? "horizontal",
+        side: params.side ?? "before",
+      };
+      if (typeof params.ratio === "number" && params.ratio > 0 && params.ratio < 1) {
+        payload.ratio = params.ratio;
+      }
+      await this.execRaw(
+        ["api", "call", "-s", params.sessionId, "session.move_block", JSON.stringify(payload)],
+        5000,
+      );
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
   async closeWindow(
     sessionId: string,
     windowId: string,
@@ -618,6 +671,10 @@ export function parseRexEventLine(line: string): RexStreamEvent | null {
       return {
         type: inner.type,
         sessionId,
+        windowId:
+          inner.payload && typeof inner.payload.window_id === "string"
+            ? inner.payload.window_id
+            : undefined,
         blockId:
           inner.payload && typeof inner.payload.block_id === "string"
             ? inner.payload.block_id
@@ -634,14 +691,116 @@ export function parseRexEventLine(line: string): RexStreamEvent | null {
         : typeof sessionObj?.session_id === "string"
           ? sessionObj.session_id
           : undefined;
+    const windowId =
+      typeof raw.payload?.window_id === "string" ? raw.payload.window_id : undefined;
 
     return {
       type: raw.type,
       sessionId,
+      windowId,
       eventName: raw.type,
       payload: raw.payload,
     };
   } catch {
     return null;
   }
+}
+
+export interface LayoutLeafBlock {
+  blockId: string;
+  rect: [number, number, number, number]; // [x, y, width, height]
+}
+
+function collectLayoutLeaves(node: RawLayoutNode | undefined, out: LayoutLeafBlock[]): void {
+  if (!node) return;
+  if (typeof node.block_id === "string" && node.block_id.length > 0) {
+    const rect: [number, number, number, number] =
+      Array.isArray(node.rect) && node.rect.length === 4
+        ? [node.rect[0]!, node.rect[1]!, node.rect[2]!, node.rect[3]!]
+        : [0, 0, 1, 1];
+    out.push({ blockId: node.block_id, rect });
+    return;
+  }
+  if (node.split) {
+    collectLayoutLeaves(node.split.before, out);
+    collectLayoutLeaves(node.split.after, out);
+  }
+}
+
+export function findBlockRectInWindow(
+  win: RawWindowSummary,
+  blockId: string,
+): [number, number, number, number] | null {
+  for (const layer of win.layers ?? []) {
+    if (layer.kind !== "tiled" || !layer.layout) continue;
+    const leaves: LayoutLeafBlock[] = [];
+    collectLayoutLeaves(layer.layout, leaves);
+    const found = leaves.find((l) => l.blockId === blockId);
+    if (found) return found.rect;
+  }
+  return null;
+}
+
+export function findEdgeBlockInWindow(
+  win: RawWindowSummary,
+  side: "before" | "after",
+  excludeBlockId: string | null = null,
+): LayoutLeafBlock | null {
+  const leaves: LayoutLeafBlock[] = [];
+  for (const layer of win.layers ?? []) {
+    if (layer.kind !== "tiled") continue;
+    if (layer.layout) {
+      collectLayoutLeaves(layer.layout, leaves);
+    } else if (Array.isArray(layer.blocks)) {
+      for (const blk of layer.blocks) {
+        if (blk.block_id) {
+          leaves.push({ blockId: blk.block_id, rect: [0, 0, 1, 1] });
+        }
+      }
+    }
+  }
+
+  const candidates = excludeBlockId
+    ? leaves.filter((l) => l.blockId !== excludeBlockId)
+    : leaves;
+  if (candidates.length === 0) return null;
+
+  let best = candidates[0]!;
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i]!;
+    if (side === "before") {
+      // Leftmost (smallest x), tie-break by topmost (smallest y)
+      if (
+        cur.rect[0] < best.rect[0] - 1e-6 ||
+        (Math.abs(cur.rect[0] - best.rect[0]) <= 1e-6 && cur.rect[1] < best.rect[1])
+      ) {
+        best = cur;
+      }
+    } else {
+      // Rightmost (largest x + width), tie-break by topmost (smallest y)
+      const curRight = cur.rect[0] + cur.rect[2];
+      const bestRight = best.rect[0] + best.rect[2];
+      if (
+        curRight > bestRight + 1e-6 ||
+        (Math.abs(curRight - bestRight) <= 1e-6 && cur.rect[1] < best.rect[1])
+      ) {
+        best = cur;
+      }
+    }
+  }
+  return best;
+}
+
+export function computeMoveRatio(
+  desiredFullRatio: number,
+  anchorWidth: number,
+  side: "before" | "after",
+): number {
+  const clampedDesired = Math.max(0.1, Math.min(0.55, desiredFullRatio));
+  const sidebarFracInAnchor =
+    anchorWidth >= 0.99
+      ? clampedDesired
+      : Math.min(0.65, Math.max(0.18, clampedDesired / Math.max(0.15, anchorWidth)));
+  const beforeRatio = side === "after" ? 1 - sidebarFracInAnchor : sidebarFracInAnchor;
+  return Math.max(0.08, Math.min(0.92, beforeRatio));
 }

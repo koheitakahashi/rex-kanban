@@ -17,6 +17,7 @@ local DEFAULT_OPTS = {
   ratio = 0.55,
   sidebar_side = "before", -- "before" (left) | "after" (right)
   sidebar_ratio = 0.22,
+  sticky_sidebar = true, -- follow active tab automatically across the session
   bounds = { 0.03, 0.04, 0.94, 0.92 },
   theme = "dark", -- "dark" | "light"
   auto_delete = nil, -- nil (use saved state) | "off" | "on_done" | "on_exit"
@@ -224,7 +225,25 @@ local function spawn_kanban(opts, ctx, mode_override, extra_args)
 end
 
 local function spawn_sidebar(opts, ctx, side_override)
-  local cmd = build_command(opts, ctx, "sidebar", nil)
+  local side = side_override or opts.sidebar_side or "before"
+  local sidebar_ratio = opts.sidebar_ratio or 0.22
+  if sidebar_ratio <= 0.08 or sidebar_ratio >= 0.6 then
+    sidebar_ratio = 0.22
+  end
+
+  local extra_args = {
+    "--sidebar-side",
+    side,
+    "--sidebar-ratio",
+    tostring(sidebar_ratio),
+  }
+  if opts.sticky_sidebar == false then
+    table.insert(extra_args, "--no-sticky")
+  else
+    table.insert(extra_args, "--sticky")
+  end
+
+  local cmd = build_command(opts, ctx, "sidebar", extra_args)
   local layout = rex.layout.block({
     flavor = "com.superlogical.terminal.shell",
     label = SIDEBAR_LABEL,
@@ -234,11 +253,6 @@ local function spawn_sidebar(opts, ctx, side_override)
     },
   })
 
-  local side = side_override or opts.sidebar_side or "before"
-  local sidebar_ratio = opts.sidebar_ratio or 0.22
-  if sidebar_ratio <= 0.08 or sidebar_ratio >= 0.6 then
-    sidebar_ratio = 0.22
-  end
   local before_ratio = side == "after" and (1 - sidebar_ratio) or sidebar_ratio
 
   local split_args = {
@@ -267,7 +281,8 @@ local function toggle_kanban(opts, ctx, mode_override, extra_args)
 end
 
 local function toggle_sidebar(opts, ctx, side_override)
-  local existing_id, sid = find_existing_block(ctx, SIDEBAR_LABEL, true)
+  -- Session-global sidebar: find across all windows so toggling closes it from any tab
+  local existing_id, sid = find_existing_block(ctx, SIDEBAR_LABEL, false)
   if existing_id then
     close_block(existing_id, sid)
     return

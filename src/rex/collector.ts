@@ -355,12 +355,16 @@ async function mapWithConcurrency<T, R>(
 export class RexCollector {
   private readonly rex: RexClient;
   private readonly gitResolver: GitInfoResolver;
-  private readonly selfBlockId: string | null;
+  private selfBlockId: string | null;
 
   constructor(rex: RexClient, selfBlockId: string | null, gitResolver?: GitInfoResolver) {
     this.rex = rex;
     this.selfBlockId = selfBlockId;
     this.gitResolver = gitResolver ?? new GitInfoResolver();
+  }
+
+  setSelfBlockId(blockId: string | null): void {
+    this.selfBlockId = blockId;
   }
 
   async collectSessionById(sessionId: string): Promise<RawSessionSnapshot | null> {

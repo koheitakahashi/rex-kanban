@@ -7,8 +7,14 @@ import type {
 } from "../core/types.js";
 import { StateStore } from "../core/store.js";
 import { TabTracker } from "../core/tracker.js";
-import { RexClient, type RexEventSubscription } from "../rex/client.js";
-import { RexCollector } from "../rex/collector.js";
+import {
+  computeMoveRatio,
+  findBlockRectInWindow,
+  findEdgeBlockInWindow,
+  RexClient,
+  type RexEventSubscription,
+} from "../rex/client.js";
+import { extractBlocksFromWindow, RexCollector } from "../rex/collector.js";
 import {
   ALT_SCREEN_ENTER,
   ALT_SCREEN_EXIT,
@@ -47,9 +53,16 @@ export class KanbanApp {
   private readonly tracker: TabTracker;
 
   private targetSessionId: string | null = null;
+  private selfBlockId: string | null = null;
   private sessionLabel: string | null = null;
   private cards: TabCard[] = [];
   private layoutMode: LayoutMode;
+  private stickySidebar: boolean;
+  private sidebarSide: "before" | "after";
+  private sidebarRatio: number;
+  private followingWindow = false;
+  private pendingFollowRequest: { windowId: string | null; focusBlockId?: string | null } | null =
+    null;
   private selectedColumn: KanbanColumnId = "running";
   private selectedTargetByColumn: Record<KanbanColumnId, NavTarget | null> = {
     running: null,
@@ -87,6 +100,7 @@ export class KanbanApp {
   constructor(options: BoardOptions) {
     this.options = options;
     this.targetSessionId = options.sessionId;
+    this.selfBlockId = options.selfBlockId;
     this.store = new StateStore();
     const persisted = this.store.load();
 
@@ -94,12 +108,20 @@ export class KanbanApp {
     this.compactMode = persisted.compactMode;
     this.themeName = options.theme ?? persisted.theme;
     this.layoutMode = options.layout ?? "kanban";
+    this.stickySidebar = options.stickySidebar ?? this.layoutMode === "sidebar";
+    this.sidebarSide = options.sidebarSide ?? "before";
+    this.sidebarRatio =
+      typeof options.sidebarRatio === "number" &&
+      options.sidebarRatio >= 0.08 &&
+      options.sidebarRatio <= 0.6
+        ? options.sidebarRatio
+        : 0.22;
 
     const autoMode = options.autoDeleteMode ?? persisted.autoDeleteMode;
     const autoDelay = options.autoDeleteDelaySec ?? persisted.autoDeleteDelaySec;
 
     this.rex = new RexClient({ server: options.server });
-    this.collector = new RexCollector(this.rex, options.selfBlockId);
+    this.collector = new RexCollector(this.rex, this.selfBlockId);
     this.tracker = new TabTracker({
       autoDeleteMode: autoMode,
       autoDeleteDelaySec: autoDelay,
@@ -107,13 +129,22 @@ export class KanbanApp {
     });
   }
 
+  private isStickySidebarActive(): boolean {
+    return this.layoutMode === "sidebar" && this.stickySidebar;
+  }
+
   private async resolveTargetSessionId(): Promise<string | null> {
-    if (this.targetSessionId) return this.targetSessionId;
-    const who = await this.rex.whoami();
-    if (who?.session_id) {
-      this.targetSessionId = who.session_id;
-      return this.targetSessionId;
+    if (!this.targetSessionId || !this.selfBlockId) {
+      const who = await this.rex.whoami();
+      if (!this.targetSessionId && who?.session_id) {
+        this.targetSessionId = who.session_id;
+      }
+      if (!this.selfBlockId && who?.block_id) {
+        this.selfBlockId = who.block_id;
+        this.collector.setSelfBlockId(this.selfBlockId);
+      }
     }
+    if (this.targetSessionId) return this.targetSessionId;
     const sessions = await this.rex.listSessions();
     if (sessions.length > 0) {
       this.targetSessionId = sessions[0]!.session_id;
@@ -143,6 +174,9 @@ export class KanbanApp {
       (ev) => {
         if (ev.eventName === "terminal.child_exited" && ev.blockId) {
           this.tracker.markChildExitedByBlock(ev.blockId, Date.now());
+        }
+        if (ev.type === "active_window_changed" && ev.windowId) {
+          void this.followActiveWindow(ev.windowId);
         }
         this.scheduleRefresh(150);
       },
@@ -332,6 +366,14 @@ export class KanbanApp {
           this.targetSessionId = snapshot.sessionId;
         }
         this.cards = this.tracker.update(snapshot, Date.now());
+
+        // Fallback sync: if the active tab changed while disconnected, follow it
+        if (this.isStickySidebarActive() && snapshot?.activeWindowId && this.selfBlockId) {
+          const selfPane = snapshot.panes.find((p) => p.blockId === this.selfBlockId);
+          if (selfPane && selfPane.windowId !== snapshot.activeWindowId) {
+            void this.followActiveWindow(snapshot.activeWindowId);
+          }
+        }
       }
       this.clampSelections();
       if (this.previewOpen && this.layoutMode === "kanban") {
@@ -910,6 +952,9 @@ export class KanbanApp {
         const target = modal.card;
         this.modal = null;
         this.render();
+        if (this.isStickySidebarActive() && target.containsSelfBlock) {
+          await this.relocateSidebarBeforeClosing(target.windowId);
+        }
         const res = await this.rex.closeWindow(target.sessionId, target.windowId);
         if (res.ok) {
           this.showToast(`閉じました: タブ "${target.label}"`);
@@ -1131,12 +1176,114 @@ export class KanbanApp {
     await this.jumpToTarget(card, pane);
   }
 
+  private async followActiveWindow(
+    targetWindowId: string | null,
+    preferredFocusBlockId?: string | null,
+  ): Promise<void> {
+    if (!this.running || !this.isStickySidebarActive() || !this.selfBlockId || !this.targetSessionId) {
+      return;
+    }
+    if (this.followingWindow) {
+      this.pendingFollowRequest = { windowId: targetWindowId, focusBlockId: preferredFocusBlockId };
+      return;
+    }
+
+    this.followingWindow = true;
+    try {
+      const sid = this.targetSessionId;
+      const selfId = this.selfBlockId;
+      const detail = await this.rex.inspectSession(sid);
+      if (!detail || !Array.isArray(detail.windows) || detail.windows.length === 0) return;
+
+      const destWindowId = detail.active_window_id ?? targetWindowId;
+      if (!destWindowId) return;
+
+      const selfWin = detail.windows.find((w) =>
+        extractBlocksFromWindow(w).some((b) => b.block_id === selfId),
+      );
+      const destWin = detail.windows.find((w) => w.window_id === destWindowId);
+      if (!selfWin || !destWin || selfWin.window_id === destWin.window_id) return;
+
+      // Remember the user's current sidebar width ratio if they resized it
+      const selfRect = findBlockRectInWindow(selfWin, selfId);
+      if (selfRect && selfRect[2] >= 0.1 && selfRect[2] <= 0.5) {
+        this.sidebarRatio = selfRect[2];
+      }
+
+      const anchor = findEdgeBlockInWindow(destWin, this.sidebarSide, selfId);
+      if (!anchor) return;
+
+      const destBlocks = extractBlocksFromWindow(destWin);
+      const focusAfter =
+        (preferredFocusBlockId && destBlocks.some((b) => b.block_id === preferredFocusBlockId)
+          ? preferredFocusBlockId
+          : null) ??
+        (destWin.focused_block_id && destWin.focused_block_id !== selfId
+          ? destWin.focused_block_id
+          : null) ??
+        anchor.blockId;
+
+      const ratio = computeMoveRatio(this.sidebarRatio, anchor.rect[2], this.sidebarSide);
+      const moved = await this.rex.moveBlock({
+        sessionId: sid,
+        blockId: selfId,
+        anchorBlockId: anchor.blockId,
+        direction: "horizontal",
+        side: this.sidebarSide,
+        ratio,
+      });
+
+      if (moved.ok && focusAfter) {
+        await this.rex.focusBlock(sid, focusAfter);
+        this.scheduleRefresh(100);
+      }
+    } finally {
+      this.followingWindow = false;
+      const next = this.pendingFollowRequest;
+      this.pendingFollowRequest = null;
+      if (next && this.running) {
+        void this.followActiveWindow(next.windowId, next.focusBlockId);
+      }
+    }
+  }
+
+  private async relocateSidebarBeforeClosing(closingWindowId: string): Promise<void> {
+    if (!this.selfBlockId || !this.targetSessionId) return;
+    const sid = this.targetSessionId;
+    const selfId = this.selfBlockId;
+    const detail = await this.rex.inspectSession(sid);
+    if (!detail || !Array.isArray(detail.windows)) return;
+
+    const survivingWin = detail.windows.find(
+      (w) =>
+        w.window_id !== closingWindowId &&
+        findEdgeBlockInWindow(w, this.sidebarSide, selfId) !== null,
+    );
+    if (!survivingWin) return;
+
+    const anchor = findEdgeBlockInWindow(survivingWin, this.sidebarSide, selfId);
+    if (!anchor) return;
+
+    const ratio = computeMoveRatio(this.sidebarRatio, anchor.rect[2], this.sidebarSide);
+    await this.rex.moveBlock({
+      sessionId: sid,
+      blockId: selfId,
+      anchorBlockId: anchor.blockId,
+      direction: "horizontal",
+      side: this.sidebarSide,
+      ratio,
+    });
+  }
+
   private async jumpToTarget(card: TabCard, pane: PaneAgentInfo | null): Promise<void> {
     const blockId = pane?.blockId ?? card.primaryBlockId;
     const res = await this.rex.jumpToWindow(card.sessionId, card.windowId, blockId);
     if (res.ok) {
       const label = pane ? `${card.label} / ${formatPaneDisplayTitle(pane)}` : card.label;
       this.showToast(`ジャンプ: ${label}`);
+      if (this.isStickySidebarActive()) {
+        void this.followActiveWindow(card.windowId, blockId);
+      }
       this.scheduleRefresh(100);
       if (this.options.closeOnJump) {
         this.shutdown();
