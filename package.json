@@ -1,0 +1,40 @@
+{
+  "name": "rex-kanban",
+  "version": "0.1.0",
+  "description": "Session-scoped interactive TUI Tab Kanban board & Sidebar for Rex (1 Project = 1 Session)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "rex-kanban": "./bin/rex-kanban"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "lua",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "rex",
+    "kanban",
+    "tui",
+    "ai-agent",
+    "session-manager",
+    "dashboard"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

@@ -1,0 +1,589 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
+import type {
+  ProgramStatusRecord,
+  RawClientInfo,
+  RawProcessResult,
+  RawSessionInspect,
+  RawSessionSummary,
+  RexStreamEvent,
+} from "../core/types.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface RexClientOptions {
+  bin?: string;
+  server?: string;
+  timeoutMs?: number;
+}
+
+export interface CreateWindowParams {
+  sessionId: string;
+  label?: string;
+  cwd?: string;
+  command?: string[];
+  keepOpen?: boolean;
+  interactive?: boolean;
+  focus?: boolean;
+}
+
+export interface CreateSessionParams {
+  label?: string;
+  cwd?: string;
+  command?: string[];
+  keepOpen?: boolean;
+  interactive?: boolean;
+}
+
+export interface CreatePaneParams {
+  sessionId?: string | null;
+  label?: string;
+  cwd?: string;
+  command?: string[];
+  placement: "split" | "tab" | "session";
+  interactive?: boolean;
+}
+
+export interface RexEventSubscription {
+  close(): void;
+}
+
+export class RexClient {
+  private readonly bin: string;
+  private readonly server?: string;
+  private readonly timeoutMs: number;
+
+  constructor(options: RexClientOptions = {}) {
+    this.bin = options.bin ?? "rex";
+    this.server = options.server;
+    this.timeoutMs = options.timeoutMs ?? 5000;
+  }
+
+  private buildArgs(args: string[]): string[] {
+    const out: string[] = [];
+    if (this.server) {
+      out.push("-S", this.server);
+    }
+    out.push("--color=never", ...args);
+    return out;
+  }
+
+  async execRaw(args: string[], timeoutMs = this.timeoutMs): Promise<string> {
+    const { stdout } = await execFileAsync(this.bin, this.buildArgs(args), {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout;
+  }
+
+  async execJson<T>(args: string[], timeoutMs = this.timeoutMs): Promise<T> {
+    const stdout = await this.execRaw(args, timeoutMs);
+    return JSON.parse(stdout) as T;
+  }
+
+  async whoami(): Promise<{ session_id?: string; block_id?: string; window_id?: string } | null> {
+    try {
+      const raw = await this.execJson<Record<string, unknown>>(["whoami", "--json"]);
+      const loc = (raw.location as Record<string, unknown> | undefined) ?? raw;
+      return {
+        session_id: typeof loc.session_id === "string" ? loc.session_id : undefined,
+        block_id: typeof loc.block_id === "string" ? loc.block_id : undefined,
+        window_id: typeof loc.window_id === "string" ? loc.window_id : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async listSessions(): Promise<RawSessionSummary[]> {
+    const res = await this.execJson<{ sessions?: RawSessionSummary[] }>(["ls", "--json"]);
+    return Array.isArray(res.sessions) ? res.sessions : [];
+  }
+
+  async inspectSession(sessionId: string): Promise<RawSessionInspect | null> {
+    try {
+      return await this.execJson<RawSessionInspect>(["session", "inspect", sessionId, "--json"]);
+    } catch {
+      return null;
+    }
+  }
+
+  async listClients(): Promise<RawClientInfo[]> {
+    try {
+      const res = await this.execJson<{ clients?: RawClientInfo[] }>(["client", "ls", "--json"]);
+      return Array.isArray(res.clients) ? res.clients : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getBlockProcess(sessionId: string, blockId: string): Promise<RawProcessResult | null> {
+    try {
+      return await this.execJson<RawProcessResult>([
+        "block",
+        "call",
+        "-s",
+        sessionId,
+        "-b",
+        blockId,
+        "process",
+        "{}",
+      ]);
+    } catch {
+      return null;
+    }
+  }
+
+  async getBlockProgramStatus(
+    sessionId: string,
+    blockId: string,
+  ): Promise<ProgramStatusRecord[]> {
+    try {
+      const res = await this.execJson<{ records?: ProgramStatusRecord[] }>([
+        "block",
+        "call",
+        "-s",
+        sessionId,
+        "-b",
+        blockId,
+        "program_status",
+        "{}",
+      ]);
+      return Array.isArray(res.records) ? res.records : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getBlockPwd(sessionId: string, blockId: string): Promise<string | null> {
+    try {
+      const res = await this.execJson<{ pwd?: string }>([
+        "block",
+        "call",
+        "-s",
+        sessionId,
+        "-b",
+        blockId,
+        "pwd",
+        "{}",
+      ]);
+      return typeof res.pwd === "string" ? res.pwd : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async getBlockTitle(sessionId: string, blockId: string): Promise<string | null> {
+    try {
+      const res = await this.execJson<{ title?: string }>([
+        "block",
+        "call",
+        "-s",
+        sessionId,
+        "-b",
+        blockId,
+        "title",
+        "{}",
+      ]);
+      return typeof res.title === "string" ? res.title : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async captureBlock(sessionId: string, blockId: string): Promise<string> {
+    try {
+      return await this.execRaw(["capture", "-s", sessionId, "-b", blockId, "--trim"], 4000);
+    } catch {
+      return "";
+    }
+  }
+
+  async jumpToWindow(
+    sessionId: string,
+    windowId: string,
+    blockId?: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
+    // Switching tabs inside the current session works directly via server commands
+    try {
+      await this.execRaw(["window", "focus", "-s", sessionId, windowId], 3000);
+      if (blockId) {
+        try {
+          await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
+        } catch {
+          // Focusing specific block is best-effort after focusing window
+        }
+      }
+      return { ok: true };
+    } catch {
+      // Fallback to block focus or app client session.select
+    }
+
+    return this.jumpToSession(sessionId, windowId, blockId, true);
+  }
+
+  async jumpToSession(
+    sessionId: string,
+    windowId?: string | null,
+    blockId?: string | null,
+    isCurrentSession = false,
+  ): Promise<{ ok: boolean; error?: string }> {
+    // Same-session jump works directly via server focus without needing app Remote Control
+    if (isCurrentSession && blockId) {
+      try {
+        await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
+        return { ok: true };
+      } catch {
+        // Fall through to app client session.select
+      }
+    }
+
+    try {
+      const clients = await this.listClients();
+      const appClient =
+        clients.find((c) => c.info?.kind === "app" && c.connection_state === "connected") ??
+        clients.find((c) => c.info?.kind === "app");
+
+      if (!appClient) {
+        return { ok: false, error: "接続中の Rex アプリクライアントが見つかりません" };
+      }
+
+      const doArgs = ["-C", appClient.client_id, "do", "session.select", `session_id=${sessionId}`];
+      if (windowId) {
+        doArgs.push(`window_id=${windowId}`);
+      }
+      await this.execRaw(doArgs, 5000);
+
+      if (blockId) {
+        try {
+          await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
+        } catch {
+          // Focusing block is best-effort after session selection
+        }
+      }
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      const msg = stderr || (err instanceof Error ? err.message : String(err));
+      if (/not accepting actions|remote control/i.test(msg)) {
+        return {
+          ok: false,
+          error: "Rex設定 > General > Remote Control をONにしてください",
+        };
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  async closeWindow(
+    sessionId: string,
+    windowId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await this.execRaw(["window", "close", "-s", sessionId, windowId], 5000);
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async closeBlock(
+    sessionId: string,
+    blockId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await this.execRaw(["block", "close", "-s", sessionId, blockId], 5000);
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async destroySession(sessionId: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await this.execRaw(["kill", sessionId], 5000);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async createPane(
+    params: CreatePaneParams,
+  ): Promise<{ ok: boolean; blockId?: string; sessionId?: string; error?: string }> {
+    if (params.placement === "session" || !params.sessionId) {
+      return this.createSession({
+        label: params.label,
+        cwd: params.cwd,
+        command: params.command,
+        interactive: params.interactive,
+      });
+    }
+
+    try {
+      const args: string[] = ["run", "-s", params.sessionId];
+      if (params.placement === "split") {
+        args.push("--split=right");
+      }
+      if (params.cwd && params.cwd.trim().length > 0) {
+        args.push("--cwd", params.cwd.trim());
+      }
+      if (params.label && params.label.trim().length > 0) {
+        args.push("--label", params.label.trim());
+      }
+      if (params.interactive && params.command && params.command.length > 0) {
+        args.push("--interactive");
+      }
+      args.push("--json");
+      if (params.command && params.command.length > 0) {
+        args.push("--", ...params.command);
+      } else {
+        args.push("--", process.env.SHELL || "/bin/zsh");
+      }
+
+      const res = await this.execJson<{
+        block_id?: string;
+        block_ids?: string[];
+        session_id?: string;
+      }>(args, 8000);
+      const blockId = res.block_id ?? res.block_ids?.[0];
+      return { ok: true, blockId, sessionId: res.session_id ?? params.sessionId };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async createWindow(
+    params: CreateWindowParams,
+  ): Promise<{ ok: boolean; windowId?: string; blockId?: string; error?: string }> {
+    try {
+      const args: string[] = ["window", "new", "-s", params.sessionId];
+      if (params.label && params.label.trim().length > 0) {
+        args.push(params.label.trim());
+      }
+      if (params.cwd && params.cwd.trim().length > 0) {
+        args.push("--cwd", params.cwd.trim());
+      }
+      if (params.keepOpen) {
+        args.push("--keep-open");
+      }
+      if (params.interactive && params.command && params.command.length > 0) {
+        args.push("--interactive");
+      }
+      if (params.focus === false) {
+        args.push("--focus=false");
+      }
+      args.push("--json");
+      if (params.command && params.command.length > 0) {
+        args.push("--", ...params.command);
+      }
+
+      const res = await this.execJson<{
+        window_id?: string;
+        window?: { window_id?: string };
+        block_id?: string;
+        block_ids?: string[];
+      }>(args, 8000);
+      const windowId = res.window_id ?? res.window?.window_id;
+      const blockId = res.block_id ?? res.block_ids?.[0];
+      return { ok: true, windowId, blockId };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async createSession(
+    params: CreateSessionParams,
+  ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+    try {
+      const args: string[] = ["new"];
+      if (params.label && params.label.trim().length > 0) {
+        args.push(params.label.trim());
+      }
+      if (params.cwd && params.cwd.trim().length > 0) {
+        args.push("--cwd", params.cwd.trim());
+      }
+      if (params.keepOpen) {
+        args.push("--keep-open");
+      }
+      if (params.interactive && params.command && params.command.length > 0) {
+        args.push("--interactive");
+      }
+      args.push("--json");
+      if (params.command && params.command.length > 0) {
+        args.push("--", ...params.command);
+      }
+
+      const res = await this.execJson<{ session_id?: string; session?: { session_id?: string } }>(
+        args,
+        8000,
+      );
+      const sessionId = res.session_id ?? res.session?.session_id;
+      return { ok: true, sessionId };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  subscribeEvents(
+    onEvent: (event: RexStreamEvent) => void,
+    onStatus?: (connected: boolean, error?: string) => void,
+    sessionId?: string | null,
+  ): RexEventSubscription {
+    let closed = false;
+    let proc: ChildProcess | null = null;
+    let reconnectTimer: NodeJS.Timeout | null = null;
+    let backoffMs = 1000;
+
+    const connect = () => {
+      if (closed) return;
+      const eventArgs = sessionId
+        ? ["events", "-s", sessionId, "--json"]
+        : ["events", "--all", "--json"];
+      const args = this.buildArgs(eventArgs);
+      proc = spawn(this.bin, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let buffer = "";
+      let stderrBuf = "";
+
+      proc.stdout?.setEncoding("utf8");
+      proc.stdout?.on("data", (chunk: string) => {
+        backoffMs = 1000;
+        onStatus?.(true);
+        buffer += chunk;
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (line.length > 0) {
+            const parsed = parseRexEventLine(line);
+            if (parsed) {
+              onEvent(parsed);
+            }
+          }
+          idx = buffer.indexOf("\n");
+        }
+      });
+
+      proc.stderr?.setEncoding("utf8");
+      proc.stderr?.on("data", (chunk: string) => {
+        stderrBuf += chunk;
+      });
+
+      proc.on("error", (err) => {
+        onStatus?.(false, err.message);
+      });
+
+      proc.on("close", () => {
+        proc = null;
+        if (closed) return;
+        onStatus?.(false, stderrBuf.trim() || "event stream disconnected");
+        reconnectTimer = setTimeout(() => {
+          backoffMs = Math.min(backoffMs * 2, 10000);
+          connect();
+        }, backoffMs);
+      });
+    };
+
+    connect();
+
+    return {
+      close() {
+        closed = true;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (proc) {
+          proc.kill("SIGTERM");
+          proc = null;
+        }
+      },
+    };
+  }
+}
+
+export function parseRexEventLine(line: string): RexStreamEvent | null {
+  try {
+    const raw = JSON.parse(line) as {
+      type?: string;
+      payload?: Record<string, unknown>;
+    };
+    if (!raw || typeof raw.type !== "string") return null;
+
+    if (raw.type === "session_event" && raw.payload) {
+      const sessionId =
+        typeof raw.payload.session_id === "string" ? raw.payload.session_id : undefined;
+      const inner = raw.payload.event as
+        | { type?: string; payload?: Record<string, unknown> }
+        | undefined;
+      if (!inner || typeof inner.type !== "string") {
+        return { type: raw.type, sessionId, payload: raw.payload };
+      }
+      if (inner.type === "block_event" && inner.payload) {
+        const blockId =
+          typeof inner.payload.block_id === "string" ? inner.payload.block_id : undefined;
+        const name = typeof inner.payload.name === "string" ? inner.payload.name : undefined;
+        const creator =
+          typeof inner.payload.creator_name === "string" ? inner.payload.creator_name : "";
+        const eventName =
+          creator === "com.superlogical.terminal" && name ? `terminal.${name}` : (name ?? "block_event");
+        return {
+          type: "block_event",
+          sessionId,
+          blockId,
+          eventName,
+          payload: (inner.payload.payload as Record<string, unknown> | undefined) ?? inner.payload,
+        };
+      }
+      return {
+        type: inner.type,
+        sessionId,
+        blockId:
+          inner.payload && typeof inner.payload.block_id === "string"
+            ? inner.payload.block_id
+            : undefined,
+        eventName: inner.type,
+        payload: inner.payload,
+      };
+    }
+
+    const sessionObj = raw.payload?.session as { session_id?: string } | undefined;
+    const sessionId =
+      typeof raw.payload?.session_id === "string"
+        ? raw.payload.session_id
+        : typeof sessionObj?.session_id === "string"
+          ? sessionObj.session_id
+          : undefined;
+
+    return {
+      type: raw.type,
+      sessionId,
+      eventName: raw.type,
+      payload: raw.payload,
+    };
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,47 @@
+#!/bin/sh
+# PATH-safe wrapper for rex-kanban (works in non-interactive shells spawned by Rex)
+set -eu
+
+for dir in "/opt/homebrew/bin" "$HOME/.asdf/shims" "/usr/local/bin" "$HOME/.volta/bin" "$HOME/.nodenv/shims" "$HOME/.local/bin"; do
+  if [ -d "$dir" ]; then
+    case ":$PATH:" in
+      *":$dir:"*) ;;
+      *) PATH="$dir:$PATH" ;;
+    esac
+  fi
+done
+
+# Also ensure Rex CLI directory is on PATH if present
+REX_APP_BIN="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+if [ -d "$REX_APP_BIN" ]; then
+  case ":$PATH:" in
+    *":$REX_APP_BIN:"*) ;;
+    *) PATH="$REX_APP_BIN:$PATH" ;;
+  esac
+fi
+export PATH
+
+SELF="$0"
+while [ -L "$SELF" ]; do
+  TARGET="$(readlink "$SELF")"
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *) SELF="$(dirname "$SELF")/$TARGET" ;;
+  esac
+done
+BIN_DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
+ROOT_DIR="$(CDPATH= cd -- "$BIN_DIR/.." && pwd)"
+CLI_JS="$ROOT_DIR/dist/cli.js"
+
+if [ ! -f "$CLI_JS" ]; then
+  echo "rex-kanban: dist/cli.js not found at $CLI_JS. Run 'npm run build' in $ROOT_DIR." >&2
+  exit 1
+fi
+
+NODE_BIN="$(command -v node || true)"
+if [ -z "$NODE_BIN" ]; then
+  echo "rex-kanban: 'node' executable not found in PATH ($PATH)." >&2
+  exit 1
+fi
+
+exec "$NODE_BIN" "$CLI_JS" "$@"
