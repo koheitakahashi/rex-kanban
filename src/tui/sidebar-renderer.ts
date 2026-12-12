@@ -354,7 +354,7 @@ function renderInlineModal(
   } else if (modal.kind === "help") {
     title = " Sidebar Keys ";
     accent = theme.accent;
-    body.push("1-9/⏎ タブへジャンプ");
+    body.push("Click/⏎/1-9 タブへ移動");
     body.push("j/k   タブ/ペイン移動");
     body.push("e/E   ペイン展開/全展開");
     body.push("w     要対応へジャンプ");

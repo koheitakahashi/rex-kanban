@@ -52,6 +52,7 @@ export class RexClient {
   private readonly bin: string;
   private readonly server?: string;
   private readonly timeoutMs: number;
+  private cachedAppClientId: string | null = null;
 
   constructor(options: RexClientOptions = {}) {
     this.bin = options.bin ?? "rex";
@@ -199,24 +200,81 @@ export class RexClient {
     }
   }
 
+  private async resolveAppClientId(sessionId?: string): Promise<string | null> {
+    if (this.cachedAppClientId) {
+      return this.cachedAppClientId;
+    }
+    const clients = await this.listClients();
+    const appClient =
+      (sessionId
+        ? clients.find(
+            (c) =>
+              c.info?.kind === "app" &&
+              c.connection_state === "connected" &&
+              c.session_ids?.includes(sessionId),
+          )
+        : undefined) ??
+      clients.find((c) => c.info?.kind === "app" && c.connection_state === "connected") ??
+      clients.find((c) => c.info?.kind === "app");
+
+    this.cachedAppClientId = appClient?.client_id ?? null;
+    return this.cachedAppClientId;
+  }
+
+  private async notifyAppSelectWindow(sessionId: string, windowId: string): Promise<boolean> {
+    const clientId = await this.resolveAppClientId(sessionId);
+    if (!clientId) return false;
+    try {
+      await this.execRaw(
+        ["-C", clientId, "do", "session.select", `session_id=${sessionId}`, `window_id=${windowId}`],
+        3000,
+      );
+      return true;
+    } catch {
+      // Retry once with fresh client list in case the cached client reconnected
+      this.cachedAppClientId = null;
+      const freshId = await this.resolveAppClientId(sessionId);
+      if (!freshId || freshId === clientId) return false;
+      try {
+        await this.execRaw(
+          ["-C", freshId, "do", "session.select", `session_id=${sessionId}`, `window_id=${windowId}`],
+          3000,
+        );
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
   async jumpToWindow(
     sessionId: string,
     windowId: string,
     blockId?: string | null,
   ): Promise<{ ok: boolean; error?: string }> {
-    // Switching tabs inside the current session works directly via server commands
+    let serverFocused = false;
     try {
       await this.execRaw(["window", "focus", "-s", sessionId, windowId], 3000);
-      if (blockId) {
-        try {
-          await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
-        } catch {
-          // Focusing specific block is best-effort after focusing window
-        }
-      }
-      return { ok: true };
+      serverFocused = true;
     } catch {
-      // Fallback to block focus or app client session.select
+      // Fall through to app client selection
+    }
+
+    // Also notify the connected Rex app client so the visible tab switches immediately
+    const appSelected = await this.notifyAppSelectWindow(sessionId, windowId);
+
+    // Focus the specific pane inside the target tab (after window selection so focus lands on the pane)
+    if (blockId) {
+      try {
+        await this.execRaw(["focus", "-s", sessionId, blockId], 3000);
+        serverFocused = true;
+      } catch {
+        // Focusing specific block is best-effort
+      }
+    }
+
+    if (serverFocused || appSelected) {
+      return { ok: true };
     }
 
     return this.jumpToSession(sessionId, windowId, blockId, true);

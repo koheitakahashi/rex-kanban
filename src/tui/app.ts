@@ -550,6 +550,14 @@ export class KanbanApp {
       this.selectedColumn = cardHit.column;
       this.selectedTargetByColumn[cardHit.column] = target;
 
+      // In sidebar mode, a single click immediately focuses the selected tab/pane
+      if (this.layoutMode === "sidebar") {
+        this.lastClick = null;
+        this.render();
+        await this.jumpToSelected();
+        return;
+      }
+
       const clickKey = `${target.kind}:${target.windowId}:${target.blockId ?? ""}`;
       const now = Date.now();
       if (this.lastClick && this.lastClick.key === clickKey && now - this.lastClick.at < 450) {
@@ -1129,6 +1137,7 @@ export class KanbanApp {
     if (res.ok) {
       const label = pane ? `${card.label} / ${formatPaneDisplayTitle(pane)}` : card.label;
       this.showToast(`ジャンプ: ${label}`);
+      this.scheduleRefresh(100);
       if (this.options.closeOnJump) {
         this.shutdown();
       }

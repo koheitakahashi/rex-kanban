@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { inferPaneAgentInfo, matchKnownAgent } from "../src/rex/collector.js";
-import { parseRexEventLine } from "../src/rex/client.js";
+import { parseRexEventLine, RexClient } from "../src/rex/client.js";
 import { formatShortPath, normalizeFileUrlPwd } from "../src/rex/git.js";
 import { getColumnNavTargets, renderBoard } from "../src/tui/renderer.js";
 import { stripAnsi } from "../src/tui/width.js";
@@ -104,6 +104,52 @@ describe("Collector & Rex parsers", () => {
     expect(formatShortPath("/Users/demo/ghq/github.com/org/rex-kanban", "/Users/demo")).toBe(
       "~/…/org/rex-kanban",
     );
+  });
+
+  it("jumpToWindow focuses server window, notifies connected app client, and focuses target block", async () => {
+    const client = new RexClient();
+    const calls: string[][] = [];
+    vi.spyOn(client, "listClients").mockResolvedValue([
+      {
+        client_id: "client:app-1",
+        connection_state: "connected",
+        session_ids: ["session:1"],
+        info: { kind: "app", name: "Rex" },
+      },
+    ]);
+    vi.spyOn(client, "execRaw").mockImplementation(async (args) => {
+      calls.push(args);
+      return "";
+    });
+
+    const res = await client.jumpToWindow("session:1", "window:2", "block:9");
+    expect(res).toEqual({ ok: true });
+    expect(calls).toEqual([
+      ["window", "focus", "-s", "session:1", "window:2"],
+      ["-C", "client:app-1", "do", "session.select", "session_id=session:1", "window_id=window:2"],
+      ["focus", "-s", "session:1", "block:9"],
+    ]);
+  });
+
+  it("jumpToWindow still succeeds via server focus when app Remote Control rejects session.select", async () => {
+    const client = new RexClient();
+    vi.spyOn(client, "listClients").mockResolvedValue([
+      {
+        client_id: "client:app-1",
+        connection_state: "connected",
+        session_ids: ["session:1"],
+        info: { kind: "app", name: "Rex" },
+      },
+    ]);
+    vi.spyOn(client, "execRaw").mockImplementation(async (args) => {
+      if (args.includes("session.select")) {
+        throw new Error("Remote control is disabled");
+      }
+      return "";
+    });
+
+    const res = await client.jumpToWindow("session:1", "window:2", "block:9");
+    expect(res).toEqual({ ok: true });
   });
 });
 
