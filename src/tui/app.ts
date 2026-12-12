@@ -3,14 +3,16 @@ import type {
   KanbanColumnId,
   LayoutMode,
   PaneAgentInfo,
+  SelfSidebarLayoutInfo,
   TabCard,
 } from "../core/types.js";
 import { StateStore } from "../core/store.js";
 import { TabTracker } from "../core/tracker.js";
 import {
+  computeExpectedFullWidth,
   computeMoveRatio,
-  findBlockRectInWindow,
   findEdgeBlockInWindow,
+  findSelfSidebarLayoutInWindow,
   RexClient,
   type RexEventSubscription,
 } from "../rex/client.js";
@@ -63,6 +65,10 @@ export class KanbanApp {
   private followingWindow = false;
   private pendingFollowRequest: { windowId: string | null; focusBlockId?: string | null } | null =
     null;
+  private lastObservedSelfLayout: { windowId: string; paneCount: number; width: number } | null =
+    null;
+  private suppressResizeLearnUntil = 0;
+  private enforcingWidth = false;
   private selectedColumn: KanbanColumnId = "running";
   private selectedTargetByColumn: Record<KanbanColumnId, NavTarget | null> = {
     running: null,
@@ -110,12 +116,11 @@ export class KanbanApp {
     this.layoutMode = options.layout ?? "kanban";
     this.stickySidebar = options.stickySidebar ?? this.layoutMode === "sidebar";
     this.sidebarSide = options.sidebarSide ?? "before";
+    const initialRatio = persisted.sidebarRatio ?? options.sidebarRatio ?? 0.16;
     this.sidebarRatio =
-      typeof options.sidebarRatio === "number" &&
-      options.sidebarRatio >= 0.08 &&
-      options.sidebarRatio <= 0.6
-        ? options.sidebarRatio
-        : 0.22;
+      typeof initialRatio === "number" && initialRatio >= 0.1 && initialRatio <= 0.35
+        ? initialRatio
+        : 0.16;
 
     const autoMode = options.autoDeleteMode ?? persisted.autoDeleteMode;
     const autoDelay = options.autoDeleteDelaySec ?? persisted.autoDeleteDelaySec;
@@ -276,6 +281,7 @@ export class KanbanApp {
       hideIdle: this.hideIdle,
       compactMode: this.compactMode,
       theme: this.themeName,
+      sidebarRatio: this.sidebarRatio,
     });
   }
 
@@ -372,6 +378,8 @@ export class KanbanApp {
           const selfPane = snapshot.panes.find((p) => p.blockId === this.selfBlockId);
           if (selfPane && selfPane.windowId !== snapshot.activeWindowId) {
             void this.followActiveWindow(snapshot.activeWindowId);
+          } else if (snapshot.selfSidebarLayout) {
+            void this.reconcileSidebarWidth(snapshot.selfSidebarLayout);
           }
         }
       }
@@ -1176,6 +1184,78 @@ export class KanbanApp {
     await this.jumpToTarget(card, pane);
   }
 
+  private async enforceSidebarWidth(layoutInfo: SelfSidebarLayoutInfo): Promise<void> {
+    if (!this.selfBlockId || !this.targetSessionId || this.enforcingWidth) return;
+    this.enforcingWidth = true;
+    try {
+      const ratio = computeMoveRatio(this.sidebarRatio, layoutInfo.splitWidth, layoutInfo.selfSide);
+      const beforeBlockId =
+        layoutInfo.selfSide === "before" ? this.selfBlockId : layoutInfo.siblingBlockId;
+      const afterBlockId =
+        layoutInfo.selfSide === "before" ? layoutInfo.siblingBlockId : this.selfBlockId;
+      this.suppressResizeLearnUntil = Date.now() + 1500;
+      const res = await this.rex.resizePane({
+        sessionId: this.targetSessionId,
+        direction: "horizontal",
+        beforeBlockId,
+        afterBlockId,
+        ratio,
+      });
+      if (res.ok) {
+        const expectedW = computeExpectedFullWidth(this.sidebarRatio, layoutInfo.splitWidth);
+        this.lastObservedSelfLayout = {
+          windowId: layoutInfo.windowId,
+          paneCount: layoutInfo.paneCount,
+          width: expectedW,
+        };
+      }
+    } finally {
+      this.enforcingWidth = false;
+    }
+  }
+
+  private async reconcileSidebarWidth(layoutInfo: SelfSidebarLayoutInfo): Promise<void> {
+    if (!this.running || !this.isStickySidebarActive() || this.followingWindow || this.enforcingWidth) {
+      return;
+    }
+
+    const expectedW = computeExpectedFullWidth(this.sidebarRatio, layoutInfo.splitWidth);
+    const prev = this.lastObservedSelfLayout;
+    const sameContext =
+      prev !== null &&
+      prev.windowId === layoutInfo.windowId &&
+      prev.paneCount === layoutInfo.paneCount;
+
+    if (sameContext && Date.now() > this.suppressResizeLearnUntil) {
+      // Same tab & same pane count: if the user dragged the border to a narrow sidebar width, remember it
+      if (Math.abs(layoutInfo.width - prev.width) > 0.015) {
+        if (layoutInfo.width >= 0.1 && layoutInfo.width <= 0.35) {
+          this.sidebarRatio = layoutInfo.width;
+          this.persistState();
+          this.lastObservedSelfLayout = {
+            windowId: layoutInfo.windowId,
+            paneCount: layoutInfo.paneCount,
+            width: layoutInfo.width,
+          };
+          return;
+        }
+      }
+    }
+
+    // Tab switched, pane count changed (e.g. a sibling pane closed), or width drifted too wide (e.g. 50%):
+    // snap the sidebar border back to the consistent target width
+    if (Math.abs(layoutInfo.width - expectedW) > 0.025) {
+      await this.enforceSidebarWidth(layoutInfo);
+      return;
+    }
+
+    this.lastObservedSelfLayout = {
+      windowId: layoutInfo.windowId,
+      paneCount: layoutInfo.paneCount,
+      width: layoutInfo.width,
+    };
+  }
+
   private async followActiveWindow(
     targetWindowId: string | null,
     preferredFocusBlockId?: string | null,
@@ -1204,12 +1284,6 @@ export class KanbanApp {
       const destWin = detail.windows.find((w) => w.window_id === destWindowId);
       if (!selfWin || !destWin || selfWin.window_id === destWin.window_id) return;
 
-      // Remember the user's current sidebar width ratio if they resized it
-      const selfRect = findBlockRectInWindow(selfWin, selfId);
-      if (selfRect && selfRect[2] >= 0.1 && selfRect[2] <= 0.5) {
-        this.sidebarRatio = selfRect[2];
-      }
-
       const anchor = findEdgeBlockInWindow(destWin, this.sidebarSide, selfId);
       if (!anchor) return;
 
@@ -1224,6 +1298,7 @@ export class KanbanApp {
         anchor.blockId;
 
       const ratio = computeMoveRatio(this.sidebarRatio, anchor.rect[2], this.sidebarSide);
+      this.suppressResizeLearnUntil = Date.now() + 1500;
       const moved = await this.rex.moveBlock({
         sessionId: sid,
         blockId: selfId,
@@ -1233,8 +1308,28 @@ export class KanbanApp {
         ratio,
       });
 
-      if (moved.ok && focusAfter) {
-        await this.rex.focusBlock(sid, focusAfter);
+      if (moved.ok) {
+        // Verify resulting sidebar width in destination window and snap with resize_pane if drifted
+        const afterDetail = await this.rex.inspectSession(sid);
+        const afterDestWin = afterDetail?.windows?.find((w) => w.window_id === destWin.window_id);
+        const afterLayout = afterDestWin
+          ? findSelfSidebarLayoutInWindow(afterDestWin, selfId)
+          : null;
+        if (afterLayout) {
+          const expectedW = computeExpectedFullWidth(this.sidebarRatio, afterLayout.splitWidth);
+          if (Math.abs(afterLayout.width - expectedW) > 0.025) {
+            await this.enforceSidebarWidth(afterLayout);
+          } else {
+            this.lastObservedSelfLayout = {
+              windowId: afterLayout.windowId,
+              paneCount: afterLayout.paneCount,
+              width: afterLayout.width,
+            };
+          }
+        }
+        if (focusAfter) {
+          await this.rex.focusBlock(sid, focusAfter);
+        }
         this.scheduleRefresh(100);
       }
     } finally {

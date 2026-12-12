@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { inferPaneAgentInfo, matchKnownAgent } from "../src/rex/collector.js";
 import {
+  computeExpectedFullWidth,
   computeMoveRatio,
   findBlockRectInWindow,
   findEdgeBlockInWindow,
+  findSelfSidebarLayoutInWindow,
   parseRexEventLine,
   RexClient,
 } from "../src/rex/client.js";
@@ -247,6 +249,78 @@ describe("Collector & Rex parsers", () => {
       direction: "horizontal",
       side: "before",
       ratio: 0.22,
+    });
+  });
+
+  it("extracts sidebar parent split info and invokes session.resize_pane to prevent 50% width drift", async () => {
+    const win = {
+      window_id: "window:1",
+      label: "Single Pane Tab",
+      layers: [
+        {
+          layer_id: "layer:1",
+          kind: "tiled",
+          layout: {
+            rect: [0, 0, 1, 1] as [number, number, number, number],
+            split: {
+              split_id: "split:1",
+              direction: "horizontal" as const,
+              ratio: 0.5,
+              before: {
+                rect: [0, 0, 0.5, 1] as [number, number, number, number],
+                block_id: "block:sidebar",
+              },
+              after: {
+                rect: [0.5, 0, 0.5, 1] as [number, number, number, number],
+                block_id: "block:main",
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    const info = findSelfSidebarLayoutInWindow(win, "block:sidebar");
+    expect(info).toEqual({
+      windowId: "window:1",
+      paneCount: 2,
+      width: 0.5,
+      splitWidth: 1,
+      selfSide: "before",
+      siblingBlockId: "block:main",
+    });
+
+    expect(computeExpectedFullWidth(0.16, 1.0)).toBeCloseTo(0.16, 4);
+    expect(computeExpectedFullWidth(0.16, 0.4)).toBeCloseTo(0.16, 4);
+
+    const client = new RexClient();
+    const calls: string[][] = [];
+    vi.spyOn(client, "execRaw").mockImplementation(async (args) => {
+      calls.push(args);
+      return "{}";
+    });
+
+    const res = await client.resizePane({
+      sessionId: "session:1",
+      direction: "horizontal",
+      beforeBlockId: "block:sidebar",
+      afterBlockId: "block:main",
+      ratio: 0.16,
+    });
+    expect(res).toEqual({ ok: true });
+    expect(calls[0]!.slice(0, 5)).toEqual([
+      "api",
+      "call",
+      "-s",
+      "session:1",
+      "session.resize_pane",
+    ]);
+    expect(JSON.parse(calls[0]![5]!)).toEqual({
+      session_id: "session:1",
+      direction: "horizontal",
+      before_block_id: "block:sidebar",
+      after_block_id: "block:main",
+      ratio: 0.16,
     });
   });
 });

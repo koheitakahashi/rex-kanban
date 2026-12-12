@@ -16,7 +16,7 @@ local DEFAULT_OPTS = {
   side = "after", -- "before" | "after"
   ratio = 0.55,
   sidebar_side = "before", -- "before" (left) | "after" (right)
-  sidebar_ratio = 0.22,
+  sidebar_ratio = 0.16,
   sticky_sidebar = true, -- follow active tab automatically across the session
   bounds = { 0.03, 0.04, 0.94, 0.92 },
   theme = "dark", -- "dark" | "light"
@@ -226,9 +226,9 @@ end
 
 local function spawn_sidebar(opts, ctx, side_override)
   local side = side_override or opts.sidebar_side or "before"
-  local sidebar_ratio = opts.sidebar_ratio or 0.22
-  if sidebar_ratio <= 0.08 or sidebar_ratio >= 0.6 then
-    sidebar_ratio = 0.22
+  local sidebar_ratio = opts.sidebar_ratio or 0.16
+  if sidebar_ratio <= 0.08 or sidebar_ratio >= 0.4 then
+    sidebar_ratio = 0.16
   end
 
   local extra_args = {

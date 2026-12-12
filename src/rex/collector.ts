@@ -7,8 +7,9 @@ import type {
   RawSessionInspect,
   RawSessionSnapshot,
   RawWindowSummary,
+  SelfSidebarLayoutInfo,
 } from "../core/types.js";
-import type { RexClient } from "./client.js";
+import { findSelfSidebarLayoutInWindow, type RexClient } from "./client.js";
 import { GitInfoResolver, normalizeFileUrlPwd } from "./git.js";
 
 interface KnownAgentMatcher {
@@ -468,6 +469,17 @@ export class RexCollector {
       isActive: w.window_id === activeWindowId,
     }));
 
+    let selfSidebarLayout: SelfSidebarLayoutInfo | null = null;
+    if (this.selfBlockId) {
+      for (const win of windows) {
+        const info = findSelfSidebarLayoutInWindow(win, this.selfBlockId);
+        if (info) {
+          selfSidebarLayout = info;
+          break;
+        }
+      }
+    }
+
     return {
       sessionId,
       label: label || sessionId.slice(-8),
@@ -476,6 +488,7 @@ export class RexCollector {
       paneCount: panes.length,
       windows: windowMetas,
       panes,
+      selfSidebarLayout,
       collectedAt,
     };
   }

@@ -50,6 +50,12 @@ export class StateStore {
         compactMode:
           typeof parsed.compactMode === "boolean" ? parsed.compactMode : DEFAULT_STATE.compactMode,
         theme: parsed.theme === "light" ? "light" : "dark",
+        sidebarRatio:
+          typeof parsed.sidebarRatio === "number" &&
+          parsed.sidebarRatio >= 0.1 &&
+          parsed.sidebarRatio <= 0.4
+            ? parsed.sidebarRatio
+            : undefined,
       };
     } catch {
       return { ...DEFAULT_STATE, pinnedAutoDeleteWindows: [] };

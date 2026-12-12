@@ -144,6 +144,15 @@ export interface RawWindowMeta {
   isActive: boolean;
 }
 
+export interface SelfSidebarLayoutInfo {
+  windowId: string;
+  paneCount: number;
+  width: number;
+  splitWidth: number;
+  selfSide: "before" | "after";
+  siblingBlockId: string;
+}
+
 export interface RawSessionSnapshot {
   sessionId: string;
   label: string;
@@ -152,6 +161,7 @@ export interface RawSessionSnapshot {
   paneCount: number;
   windows: RawWindowMeta[];
   panes: PaneAgentInfo[];
+  selfSidebarLayout?: SelfSidebarLayoutInfo | null;
   collectedAt: number;
 }
 
@@ -187,6 +197,7 @@ export interface PersistedState {
   hideIdle: boolean;
   compactMode: boolean;
   theme: "dark" | "light";
+  sidebarRatio?: number;
 }
 
 export interface RexStreamEvent {

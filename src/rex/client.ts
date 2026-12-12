@@ -9,6 +9,7 @@ import type {
   RawSessionSummary,
   RawWindowSummary,
   RexStreamEvent,
+  SelfSidebarLayoutInfo,
 } from "../core/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -26,6 +27,14 @@ export interface MoveBlockParams {
   direction?: "horizontal" | "vertical";
   side?: "before" | "after";
   ratio?: number;
+}
+
+export interface ResizePaneParams {
+  sessionId: string;
+  beforeBlockId: string;
+  afterBlockId: string;
+  direction?: "horizontal" | "vertical";
+  ratio: number;
 }
 
 export interface CreateWindowParams {
@@ -377,6 +386,30 @@ export class RexClient {
       }
       await this.execRaw(
         ["api", "call", "-s", params.sessionId, "session.move_block", JSON.stringify(payload)],
+        5000,
+      );
+      return { ok: true };
+    } catch (err) {
+      const stderr =
+        err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string"
+          ? err.stderr.trim()
+          : "";
+      return { ok: false, error: stderr || (err instanceof Error ? err.message : String(err)) };
+    }
+  }
+
+  async resizePane(params: ResizePaneParams): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const ratio = Math.max(0.05, Math.min(0.95, params.ratio));
+      const payload = {
+        session_id: params.sessionId,
+        direction: params.direction ?? "horizontal",
+        before_block_id: params.beforeBlockId,
+        after_block_id: params.afterBlockId,
+        ratio,
+      };
+      await this.execRaw(
+        ["api", "call", "-s", params.sessionId, "session.resize_pane", JSON.stringify(payload)],
         5000,
       );
       return { ok: true };
@@ -796,11 +829,89 @@ export function computeMoveRatio(
   anchorWidth: number,
   side: "before" | "after",
 ): number {
-  const clampedDesired = Math.max(0.1, Math.min(0.55, desiredFullRatio));
+  const clampedDesired = Math.max(0.1, Math.min(0.4, desiredFullRatio));
   const sidebarFracInAnchor =
     anchorWidth >= 0.99
       ? clampedDesired
-      : Math.min(0.65, Math.max(0.18, clampedDesired / Math.max(0.15, anchorWidth)));
+      : Math.min(0.6, Math.max(0.16, clampedDesired / Math.max(0.15, anchorWidth)));
   const beforeRatio = side === "after" ? 1 - sidebarFracInAnchor : sidebarFracInAnchor;
   return Math.max(0.08, Math.min(0.92, beforeRatio));
+}
+
+export function computeExpectedFullWidth(desiredFullRatio: number, splitWidth: number): number {
+  const localFrac = computeMoveRatio(desiredFullRatio, splitWidth, "before");
+  return localFrac * splitWidth;
+}
+
+function firstLeafBlockId(node: RawLayoutNode | undefined): string | null {
+  if (!node) return null;
+  if (typeof node.block_id === "string" && node.block_id.length > 0) return node.block_id;
+  if (node.split) {
+    return firstLeafBlockId(node.split.before) ?? firstLeafBlockId(node.split.after);
+  }
+  return null;
+}
+
+function findDirectHorizontalParentSplit(
+  node: RawLayoutNode | undefined,
+  blockId: string,
+): {
+  width: number;
+  splitWidth: number;
+  selfSide: "before" | "after";
+  siblingBlockId: string;
+} | null {
+  if (!node || !node.split) return null;
+  const sp = node.split;
+  if (sp.direction === "horizontal") {
+    if (sp.before?.block_id === blockId) {
+      const sib = firstLeafBlockId(sp.after);
+      if (sib) {
+        const splitWidth = Array.isArray(node.rect) && node.rect.length === 4 ? node.rect[2]! : 1;
+        const width =
+          Array.isArray(sp.before.rect) && sp.before.rect.length === 4
+            ? sp.before.rect[2]!
+            : splitWidth * sp.ratio;
+        return { width, splitWidth, selfSide: "before", siblingBlockId: sib };
+      }
+    }
+    if (sp.after?.block_id === blockId) {
+      const sib = firstLeafBlockId(sp.before);
+      if (sib) {
+        const splitWidth = Array.isArray(node.rect) && node.rect.length === 4 ? node.rect[2]! : 1;
+        const width =
+          Array.isArray(sp.after.rect) && sp.after.rect.length === 4
+            ? sp.after.rect[2]!
+            : splitWidth * (1 - sp.ratio);
+        return { width, splitWidth, selfSide: "after", siblingBlockId: sib };
+      }
+    }
+  }
+  return (
+    findDirectHorizontalParentSplit(sp.before, blockId) ??
+    findDirectHorizontalParentSplit(sp.after, blockId)
+  );
+}
+
+export function findSelfSidebarLayoutInWindow(
+  win: RawWindowSummary,
+  blockId: string,
+): SelfSidebarLayoutInfo | null {
+  for (const layer of win.layers ?? []) {
+    if (layer.kind !== "tiled" || !layer.layout) continue;
+    const leaves: LayoutLeafBlock[] = [];
+    collectLayoutLeaves(layer.layout, leaves);
+    const parent = findDirectHorizontalParentSplit(layer.layout, blockId);
+    if (parent) {
+      return {
+        windowId: win.window_id,
+        paneCount: leaves.length,
+        width: parent.width,
+        splitWidth: parent.splitWidth,
+        selfSide: parent.selfSide,
+        siblingBlockId: parent.siblingBlockId,
+      };
+    }
+  }
+  return null;
 }

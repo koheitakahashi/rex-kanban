@@ -18,7 +18,7 @@ Options:
   --layout <kanban|sidebar>          Initial layout mode (default: kanban)
   --sticky / --no-sticky             Follow active tab automatically in sidebar mode (default: on)
   --sidebar-side <before|after>      Edge for sticky sidebar placement (default: before)
-  --sidebar-ratio <0.08..0.6>        Preferred width ratio for sticky sidebar (default: 0.22)
+  --sidebar-ratio <0.10..0.35>       Preferred width ratio for sticky sidebar (default: 0.16)
   -s, --session <id|label>           Target Rex session (defaults to current session via whoami)
   --self-session <id>                Alias for --session
   --self-block <id>                  Block ID running rex-kanban (defaults to $REX_BLOCK)
@@ -92,7 +92,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
     } else if (arg === "--sidebar-ratio" && argv[i + 1]) {
       const r = Number(argv[++i]);
-      if (Number.isFinite(r) && r >= 0.08 && r <= 0.6) {
+      if (Number.isFinite(r) && r >= 0.1 && r <= 0.35) {
         options.sidebarRatio = r;
       }
     } else if (arg === "--layout" && argv[i + 1]) {
